@@ -242,7 +242,6 @@ final class MQTTConnection {
                 abortConnection(CONNECTION_REFUSED_BAD_USER_NAME_OR_PASSWORD);
             }
 
-            channel.close().addListener(CLOSE_ON_FAILURE);
             return PostOffice.RouteResult.failed(clientId);
         }
 
@@ -505,8 +504,9 @@ final class MQTTConnection {
         MqttConnAckMessage badProto = MqttMessageBuilders.connAck()
             .returnCode(returnCode)
             .sessionPresent(false).build();
-        channel.writeAndFlush(badProto).addListener(FIRE_EXCEPTION_ON_FAILURE);
-        channel.close().addListener(CLOSE_ON_FAILURE);
+        channel.writeAndFlush(badProto)
+            .addListener(FIRE_EXCEPTION_ON_FAILURE)
+            .addListener(ChannelFutureListener.CLOSE);
     }
 
     private void abortConnectionV5(MqttConnectReturnCode returnCode, ConnAckPropertiesBuilder propertiesBuilder) {
@@ -514,8 +514,9 @@ final class MQTTConnection {
             .returnCode(returnCode)
             .properties(propertiesBuilder.build())
             .sessionPresent(false).build();
-        channel.writeAndFlush(badProto).addListener(FIRE_EXCEPTION_ON_FAILURE);
-        channel.close().addListener(CLOSE_ON_FAILURE);
+        channel.writeAndFlush(badProto)
+            .addListener(FIRE_EXCEPTION_ON_FAILURE)
+            .addListener(ChannelFutureListener.CLOSE);
     }
 
     private boolean login(MqttConnectMessage msg, final String clientId) {

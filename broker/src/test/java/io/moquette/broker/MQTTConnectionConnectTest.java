@@ -27,6 +27,8 @@ import io.netty.channel.ChannelOutboundHandlerAdapter;
 import io.netty.channel.ChannelPromise;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.codec.mqtt.MqttConnectMessage;
+import io.netty.handler.codec.mqtt.MqttConnectReturnCode;
+import io.netty.handler.codec.mqtt.MqttConnAckMessage;
 import io.netty.handler.codec.mqtt.MqttMessageBuilders;
 import io.netty.handler.codec.mqtt.MqttProperties;
 import io.netty.handler.codec.mqtt.MqttVersion;
@@ -46,6 +48,7 @@ import java.util.HashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.atomic.AtomicReference;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLPeerUnverifiedException;
 import javax.net.ssl.SSLSession;
@@ -159,6 +162,56 @@ public class MQTTConnectionConnectTest {
         // Verify
         assertEqualsConnAck(CONNECTION_REFUSED_BAD_USER_NAME_OR_PASSWORD, channel.readOutbound());
         assertFalse(channel.isOpen(), "Connection should be closed by the broker.");
+    }
+
+    @Test
+    public void invalidAuthenticationWaitsForConnAckWriteBeforeClosing() {
+        assertInvalidAuthenticationWaitsForConnAckWriteBeforeClosing(MqttVersion.MQTT_3_1);
+    }
+
+    @Test
+    public void invalidAuthenticationMqtt5WaitsForConnAckWriteBeforeClosing() {
+        assertInvalidAuthenticationWaitsForConnAckWriteBeforeClosing(MqttVersion.MQTT_5);
+    }
+
+    private void assertInvalidAuthenticationWaitsForConnAckWriteBeforeClosing(MqttVersion version) {
+        AtomicReference<MqttConnAckMessage> connAck = new AtomicReference<>();
+        AtomicReference<ChannelPromise> writePromise = new AtomicReference<>();
+        channel.pipeline().addLast(
+                new ChannelOutboundHandlerAdapter() {
+                    @Override
+                    public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) {
+                        if (msg instanceof MqttConnAckMessage) {
+                            connAck.set((MqttConnAckMessage) msg);
+                            writePromise.set(promise);
+                        } else {
+                            ctx.write(msg, promise);
+                        }
+                    }
+                });
+
+        MqttConnectMessage msg =
+                connMsg.clientId(FAKE_CLIENT_ID)
+                        .protocolVersion(version)
+                        .username(TEST_USER + "_fake")
+                        .password(TEST_PWD)
+                        .build();
+        sut.processConnect(msg);
+
+        assertNotNull(connAck.get());
+        MqttConnectReturnCode expectedReturnCode =
+                version == MqttVersion.MQTT_5
+                        ? CONNECTION_REFUSED_BAD_USERNAME_OR_PASSWORD
+                        : CONNECTION_REFUSED_BAD_USER_NAME_OR_PASSWORD;
+        assertEqualsConnAck(expectedReturnCode, connAck.get());
+        assertNotNull(writePromise.get());
+        assertFalse(writePromise.get().isDone(), "CONNACK write should still be pending");
+        assertTrue(channel.isOpen(), "Connection must remain open while CONNACK is pending");
+
+        writePromise.get().setSuccess();
+        channel.runPendingTasks();
+
+        assertFalse(channel.isOpen(), "Connection should close after the CONNACK write completes");
     }
 
     @Test
