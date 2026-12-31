@@ -63,6 +63,7 @@ final class MQTTConnection {
 
     static final boolean sessionLoopDebug = Boolean.parseBoolean(System.getProperty("moquette.session_loop.debug", "false"));
     private static final int UNDEFINED_VERSION = -1;
+    static final long CONNACK_CLOSE_DELAY_MILLIS = 10;
 
     final Channel channel;
     private final BrokerConfiguration brokerConfig;
@@ -504,9 +505,7 @@ final class MQTTConnection {
         MqttConnAckMessage badProto = MqttMessageBuilders.connAck()
             .returnCode(returnCode)
             .sessionPresent(false).build();
-        channel.writeAndFlush(badProto)
-            .addListener(FIRE_EXCEPTION_ON_FAILURE)
-            .addListener(ChannelFutureListener.CLOSE);
+        writeConnAckAndClose(badProto);
     }
 
     private void abortConnectionV5(MqttConnectReturnCode returnCode, ConnAckPropertiesBuilder propertiesBuilder) {
@@ -514,9 +513,24 @@ final class MQTTConnection {
             .returnCode(returnCode)
             .properties(propertiesBuilder.build())
             .sessionPresent(false).build();
-        channel.writeAndFlush(badProto)
+        writeConnAckAndClose(badProto);
+    }
+
+    private void writeConnAckAndClose(MqttConnAckMessage connAck) {
+        channel.writeAndFlush(connAck)
             .addListener(FIRE_EXCEPTION_ON_FAILURE)
-            .addListener(ChannelFutureListener.CLOSE);
+            .addListener(
+                future -> {
+                    if (!future.isSuccess()) {
+                        channel.close().addListener(CLOSE_ON_FAILURE);
+                        return;
+                    }
+                    // Allow the peer to consume the rejected CONNACK before closing the socket.
+                    channel.eventLoop().schedule(
+                        () -> channel.close().addListener(CLOSE_ON_FAILURE),
+                        CONNACK_CLOSE_DELAY_MILLIS,
+                        TimeUnit.MILLISECONDS);
+                });
     }
 
     private boolean login(MqttConnectMessage msg, final String clientId) {
