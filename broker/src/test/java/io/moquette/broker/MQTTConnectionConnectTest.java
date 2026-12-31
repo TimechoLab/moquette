@@ -183,6 +183,37 @@ public class MQTTConnectionConnectTest {
         assertInvalidAuthenticationWaitsForConnAckWriteBeforeClosing(MqttVersion.MQTT_5);
     }
 
+    @Test
+    public void invalidAuthenticationClosesConnectionWhenConnAckWriteFails() {
+        AtomicReference<ChannelPromise> writePromise = new AtomicReference<>();
+        channel.pipeline().addLast(
+                new ChannelOutboundHandlerAdapter() {
+                    @Override
+                    public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) {
+                        if (msg instanceof MqttConnAckMessage) {
+                            writePromise.set(promise);
+                        } else {
+                            ctx.write(msg, promise);
+                        }
+                    }
+                });
+
+        MqttConnectMessage msg =
+                connMsg.clientId(FAKE_CLIENT_ID)
+                        .username(TEST_USER + "_fake")
+                        .password(TEST_PWD)
+                        .build();
+        sut.processConnect(msg);
+
+        assertNotNull(writePromise.get());
+        assertTrue(channel.isOpen(), "Connection must remain open while CONNACK is pending");
+
+        writePromise.get().setFailure(new IOException("simulated CONNACK write failure"));
+        channel.runPendingTasks();
+
+        assertFalse(channel.isOpen(), "Connection should close when CONNACK writing fails");
+    }
+
     private void assertInvalidAuthenticationWaitsForConnAckWriteBeforeClosing(MqttVersion version) {
         AtomicReference<MqttConnAckMessage> connAck = new AtomicReference<>();
         AtomicReference<ChannelPromise> writePromise = new AtomicReference<>();

@@ -518,10 +518,10 @@ final class MQTTConnection {
 
     private void writeConnAckAndClose(MqttConnAckMessage connAck) {
         channel.writeAndFlush(connAck)
-            .addListener(FIRE_EXCEPTION_ON_FAILURE)
             .addListener(
                 future -> {
                     if (!future.isSuccess()) {
+                        LOG.warn("Failed to write rejected CONNACK. Closing the connection.", future.cause());
                         channel.close().addListener(CLOSE_ON_FAILURE);
                         return;
                     }
