@@ -21,6 +21,7 @@ import io.moquette.broker.security.PermitAllAuthorizatorPolicy;
 import io.moquette.broker.subscriptions.CTrieSubscriptionDirectory;
 import io.moquette.broker.subscriptions.ISubscriptionsDirectory;
 import io.moquette.persistence.MemorySubscriptionsRepository;
+import io.netty.buffer.Unpooled;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelOutboundHandlerAdapter;
@@ -29,8 +30,13 @@ import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.codec.mqtt.MqttConnectMessage;
 import io.netty.handler.codec.mqtt.MqttConnectReturnCode;
 import io.netty.handler.codec.mqtt.MqttConnAckMessage;
+import io.netty.handler.codec.mqtt.MqttFixedHeader;
+import io.netty.handler.codec.mqtt.MqttMessage;
 import io.netty.handler.codec.mqtt.MqttMessageBuilders;
+import io.netty.handler.codec.mqtt.MqttMessageType;
 import io.netty.handler.codec.mqtt.MqttProperties;
+import io.netty.handler.codec.mqtt.MqttPublishMessage;
+import io.netty.handler.codec.mqtt.MqttQoS;
 import io.netty.handler.codec.mqtt.MqttVersion;
 import io.netty.handler.ssl.SslHandler;
 import org.junit.jupiter.api.AfterEach;
@@ -48,7 +54,7 @@ import java.util.HashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLPeerUnverifiedException;
@@ -63,8 +69,10 @@ import io.moquette.metrics.MetricsProviderNull;
 import static io.netty.handler.codec.mqtt.MqttConnectReturnCode.*;
 import static java.util.Collections.singleton;
 import static java.util.Collections.singletonMap;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -134,14 +142,6 @@ public class MQTTConnectionConnectTest {
         return new MQTTConnection(channel, config, mockAuthenticator, sessionRegistry, postOffice);
     }
 
-    private static void assertConnectionClosedAfterRejectedConnAck(EmbeddedChannel channel, String message) {
-        channel.runPendingTasks();
-        channel.advanceTimeBy(MQTTConnection.CONNACK_CLOSE_DELAY_MILLIS, TimeUnit.MILLISECONDS);
-        channel.runScheduledPendingTasks();
-        channel.runPendingTasks();
-        assertFalse(channel.isOpen(), message);
-    }
-
     @Test
     public void testZeroByteClientIdWithCleanSession() throws InterruptedException, ExecutionException {
         // Connect message with clean session set to true and client id is null.
@@ -170,7 +170,7 @@ public class MQTTConnectionConnectTest {
 
         // Verify
         assertEqualsConnAck(CONNECTION_REFUSED_BAD_USER_NAME_OR_PASSWORD, channel.readOutbound());
-        assertConnectionClosedAfterRejectedConnAck(channel, "Connection should be closed by the broker.");
+        assertFalse(channel.isOpen(), "Connection should be closed by the broker.");
     }
 
     @Test
@@ -214,6 +214,71 @@ public class MQTTConnectionConnectTest {
         assertFalse(channel.isOpen(), "Connection should close when CONNACK writing fails");
     }
 
+    @Test
+    public void rejectedConnectionIgnoresMessagesWhileConnAckWriteIsPending() {
+        AtomicInteger connAckWrites = new AtomicInteger();
+        AtomicReference<ChannelPromise> writePromise = new AtomicReference<>();
+        channel.pipeline().addLast(
+                new ChannelOutboundHandlerAdapter() {
+                    @Override
+                    public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) {
+                        if (msg instanceof MqttConnAckMessage) {
+                            connAckWrites.incrementAndGet();
+                            writePromise.set(promise);
+                        } else {
+                            ctx.write(msg, promise);
+                        }
+                    }
+                });
+
+        MqttConnectMessage rejectedMsg =
+                connMsg.clientId(FAKE_CLIENT_ID)
+                        .username(TEST_USER + "_fake")
+                        .password(TEST_PWD)
+                        .build();
+        sut.processConnect(rejectedMsg);
+
+        assertNotNull(writePromise.get());
+        assertFalse(writePromise.get().isDone(), "CONNACK write should still be pending");
+        assertEquals(1, connAckWrites.get());
+
+        MqttPublishMessage publish = MqttMessageBuilders.publish()
+                .topicName("test/topic")
+                .qos(MqttQoS.AT_LEAST_ONCE)
+                .messageId(1)
+                .payload(Unpooled.copiedBuffer("payload", StandardCharsets.UTF_8))
+                .build();
+        try {
+            sut.handleMessage(publish);
+        } finally {
+            publish.release();
+        }
+
+        MqttConnectMessage secondConnect =
+                connMsg.clientId(FAKE_CLIENT_ID)
+                        .username(TEST_USER)
+                        .password(TEST_PWD)
+                        .build();
+        sut.handleMessage(secondConnect);
+
+        MqttMessage pingReq =
+                new MqttMessage(
+                        new MqttFixedHeader(MqttMessageType.PINGREQ, false, MqttQoS.AT_MOST_ONCE, false, 0));
+        sut.handleMessage(pingReq);
+
+        assertNull(
+                channel.readOutbound(),
+                "Messages received on a rejected connection must not produce responses");
+        assertEquals(1, connAckWrites.get(), "A rejected connection must not send a second CONNACK");
+        assertTrue(channel.isOpen(), "The guard must not close the channel before the CONNACK is written");
+        assertFalse(sut.isConnected(), "A rejected connection must not become connected");
+
+        writePromise.get().setSuccess();
+        channel.runPendingTasks();
+
+        assertFalse(channel.isOpen(), "Connection should close once the CONNACK write completes");
+    }
+
     private void assertInvalidAuthenticationWaitsForConnAckWriteBeforeClosing(MqttVersion version) {
         AtomicReference<MqttConnAckMessage> connAck = new AtomicReference<>();
         AtomicReference<ChannelPromise> writePromise = new AtomicReference<>();
@@ -251,13 +316,7 @@ public class MQTTConnectionConnectTest {
         writePromise.get().setSuccess();
         channel.runPendingTasks();
 
-        assertTrue(channel.isOpen(), "Connection should remain open briefly after the CONNACK write completes");
-
-        channel.advanceTimeBy(MQTTConnection.CONNACK_CLOSE_DELAY_MILLIS, TimeUnit.MILLISECONDS);
-        channel.runScheduledPendingTasks();
-        channel.runPendingTasks();
-
-        assertFalse(channel.isOpen(), "Connection should close after the CONNACK delivery grace period");
+        assertFalse(channel.isOpen(), "Connection should close after the CONNACK write completes");
     }
 
     @Test
@@ -394,7 +453,7 @@ public class MQTTConnectionConnectTest {
 
         // Verify
         assertEqualsConnAck(CONNECTION_REFUSED_BAD_USER_NAME_OR_PASSWORD, channel.readOutbound());
-        assertConnectionClosedAfterRejectedConnAck(channel, "Connection must be closed by the broker");
+        assertFalse(channel.isOpen(), "Connection must be closed by the broker");
     }
 
     @Test
@@ -445,7 +504,7 @@ public class MQTTConnectionConnectTest {
         // Verify
         Thread.sleep(100);
         assertEqualsConnAck(CONNECTION_REFUSED_BAD_USER_NAME_OR_PASSWORD, channel.readOutbound());
-        assertConnectionClosedAfterRejectedConnAck(channel, "Connection must be closed by the broker");
+        assertFalse(channel.isOpen(), "Connection must be closed by the broker");
     }
 
 
@@ -462,7 +521,7 @@ public class MQTTConnectionConnectTest {
 
         // Verify
         assertEqualsConnAck(CONNECTION_REFUSED_BAD_USER_NAME_OR_PASSWORD, channel.readOutbound());
-        assertConnectionClosedAfterRejectedConnAck(channel, "Connection must be closed by the broker");
+        assertFalse(channel.isOpen(), "Connection must be closed by the broker");
     }
 
     @Test
@@ -479,7 +538,7 @@ public class MQTTConnectionConnectTest {
 
         // Verify
         assertEqualsConnAck(CONNECTION_REFUSED_BAD_USER_NAME_OR_PASSWORD, channel.readOutbound());
-        assertConnectionClosedAfterRejectedConnAck(channel, "Connection should be closed by the broker.");
+        assertFalse(channel.isOpen(), "Connection should be closed by the broker.");
     }
 
     @Test
@@ -498,7 +557,7 @@ public class MQTTConnectionConnectTest {
         sut.processConnect(msg);
         assertEqualsConnAck("Zero byte client identifiers are not allowed",
                             CONNECTION_REFUSED_IDENTIFIER_REJECTED, channel.readOutbound());
-        assertConnectionClosedAfterRejectedConnAck(channel, "Connection must closed");
+        assertFalse(channel.isOpen(), "Connection must closed");
     }
 
     @Test
@@ -511,7 +570,7 @@ public class MQTTConnectionConnectTest {
         sut.processConnect(msg);
         assertEqualsConnAck("Identifier must be rejected due to having clean session set to false",
                             CONNECTION_REFUSED_IDENTIFIER_REJECTED, channel.readOutbound());
-        assertConnectionClosedAfterRejectedConnAck(channel, "Connection must be closed by the broker");
+        assertFalse(channel.isOpen(), "Connection must be closed by the broker");
     }
 
     @Test
@@ -544,8 +603,9 @@ public class MQTTConnectionConnectTest {
         assertEqualsConnAck(CONNECTION_REFUSED_BAD_USER_NAME_OR_PASSWORD, evilChannel.readOutbound());
         // the good client remains connected
         assertTrue(channel.isOpen(), "Original connected client must remain connected");
-        assertConnectionClosedAfterRejectedConnAck(
-                evilChannel, "Channel trying to connect with bad credentials must be closed");
+        assertFalse(
+                evilChannel.isOpen(),
+                "Channel trying to connect with bad credentials must be closed");
     }
 
     @Test

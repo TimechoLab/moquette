@@ -63,7 +63,6 @@ final class MQTTConnection {
 
     static final boolean sessionLoopDebug = Boolean.parseBoolean(System.getProperty("moquette.session_loop.debug", "false"));
     private static final int UNDEFINED_VERSION = -1;
-    static final long CONNACK_CLOSE_DELAY_MILLIS = 10;
 
     final Channel channel;
     private final BrokerConfiguration brokerConfig;
@@ -72,6 +71,7 @@ final class MQTTConnection {
     private final PostOffice postOffice;
     private final int topicAliasMaximum;
     private volatile boolean connected;
+    private volatile boolean closing;
     private final AtomicInteger lastPacketId = new AtomicInteger(0);
     private Session bindedSession;
     private int protocolVersion;
@@ -108,6 +108,11 @@ final class MQTTConnection {
 
     void handleMessage(MqttMessage msg) {
         MqttMessageType messageType = msg.fixedHeader().messageType();
+        if (closing) {
+            // The connection is already being rejected and closed; the caller releases the message.
+            LOG.debug("Ignoring MQTT message {} received on a closing connection", messageType);
+            return;
+        }
         LOG.debug("Received MQTT message, type: {}", messageType);
         switch (messageType) {
             case CONNECT:
@@ -517,19 +522,16 @@ final class MQTTConnection {
     }
 
     private void writeConnAckAndClose(MqttConnAckMessage connAck) {
+        // Stop dispatching inbound messages before sending the rejection: anything the client
+        // sends while the CONNACK write is pending must not be processed on this connection.
+        closing = true;
         channel.writeAndFlush(connAck)
             .addListener(
                 future -> {
                     if (!future.isSuccess()) {
                         LOG.warn("Failed to write rejected CONNACK. Closing the connection.", future.cause());
-                        channel.close().addListener(CLOSE_ON_FAILURE);
-                        return;
                     }
-                    // Allow the peer to consume the rejected CONNACK before closing the socket.
-                    channel.eventLoop().schedule(
-                        () -> channel.close().addListener(CLOSE_ON_FAILURE),
-                        CONNACK_CLOSE_DELAY_MILLIS,
-                        TimeUnit.MILLISECONDS);
+                    channel.close().addListener(CLOSE_ON_FAILURE);
                 });
     }
 
